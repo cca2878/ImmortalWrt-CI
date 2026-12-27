@@ -1,132 +1,165 @@
-import importlib.util
+import contextlib
 import os
 from pathlib import Path
-import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
-FIXTURES = ROOT / "tests/fixtures/security"
-spec = importlib.util.spec_from_file_location("security_updates", ROOT / "Configs/security_updates.py")
-security = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(security)
+CONFIGS = ROOT / "Configs"
+sys.path.insert(0, str(CONFIGS))
+import security_updates as security
+from maintenance import check_config
+
+WORKFLOW = yaml.safe_load((ROOT / ".github/workflows/WRT-CONTAINER.yml").read_text())
+STEPS = {step['name']: step.get('run', '') for step in WORKFLOW['jobs']['core']['steps']}
+
+
+def commit(message):
+    security.git('add', '.')
+    security.git('-c', 'user.name=tests', '-c', 'user.email=test@example.org',
+                 'commit', '-qm', message)
+    return security.git('rev-parse', 'HEAD')
 
 
 class BackportTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.previous = Path.cwd()
-        os.chdir(self.temp.name)
-        self.addCleanup(os.chdir, self.previous)
-        security.CA.parent.mkdir(parents=True)
-        shutil.copyfile(FIXTURES / "ca.Makefile", security.CA)
-        for path in security.SOURCE_UPDATES:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(FIXTURES / f"{path.parent.name}.Makefile", path)
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(temp.name)
+        security.git("init", "-q")
 
-    def feed(self, minor):
-        target = security.GOLANG / f"golang{minor}/Makefile"
-        target.parent.mkdir(parents=True)
-        shutil.copyfile(FIXTURES / f"golang{minor}.Makefile", target)
-
-    def test_ap_backports_are_idempotent_and_keep_feed_pins(self):
-        self.feed("1.27")
-        for _ in range(2):
+    def test_restore_all_recipe_files_and_reject_drift(self):
+        path = Path("package/example")
+        path.mkdir(parents=True)
+        makefile = path / 'Makefile'
+        makefile.write_text('old')
+        old_patch = path / 'old.patch'
+        old_patch.touch()
+        old = commit("vendor")
+        makefile.write_text('fixed')
+        old_patch.unlink()
+        new_patch = path / 'new.patch'
+        new_patch.touch()
+        new = commit("upstream")
+        security.git("checkout", "-q", old)
+        with patch.multiple(security, AP_SOURCE=old, UPSTREAM=new, RECIPES=(str(path),)), \
+                patch.object(security.wireless, 'apply'):
             security.apply_source()
-            security.apply_feeds("re_cs_02_ap")
-            self.assertEqual(len(security.verify("re_cs_02_ap")["packages"]), 5)
-        before = {p: p.read_bytes() for p in Path(".").rglob("Makefile")}
-        security.apply_source()
-        security.apply_feeds("re_cs_02_ap")
-        self.assertEqual(before, {p: p.read_bytes() for p in before})
-        self.assertFalse((security.GOLANG / "golang1.26").exists())
-        config = yaml.safe_load((ROOT / "Configs/re_cs_02_ap.yml").read_text())
-        self.assertIn("^8d50d4ea3f11eef6f8fcc889cd35ba6fcb530481", config["hooks"]["before_feeds_update"])
-
-    def test_x86_uses_upstream_without_security_overlay(self):
-        config = yaml.safe_load((ROOT / "Configs/x86_jp_skylake.yml").read_text())
-        self.assertEqual(config["hooks"]["after_clone"], "")
-        self.assertEqual(config["hooks"]["after_feeds_update"], "")
-        self.assertNotIn("security_updates.py", config["hooks"]["before_compile"])
-        self.assertNotIn("x86_jp_skylake", security.PROFILES)
-        self.assertFalse((ROOT / "Configs/security/golang1.27/Makefile").exists())
-
-    def test_rpcd_update_requires_reviewed_ubus_source(self):
-        self.feed("1.27")
-        security.apply_source()
-        security.apply_feeds("re_cs_02_ap")
-        path = Path("package/system/ubus/Makefile")
-        path.write_text(security.replace(path.read_text(), "PKG_SOURCE_VERSION", "414c60a2e29e72c2c4f573bc50ad54aef076d169"))
-        with self.assertRaises(ValueError):
-            security.verify("re_cs_02_ap")
-
-    def test_unknown_go_patch_is_rejected_without_overwriting(self):
-        self.feed("1.27")
-        target = security.GOLANG / "golang1.27/Makefile"
-        original = security.replace(target.read_text(), "GO_VERSION_PATCH", "4")
-        target.write_text(original)
-        with self.assertRaisesRegex(ValueError, "unexpected GO_VERSION_PATCH=4"):
-            security.apply_feeds("re_cs_02_ap")
-        self.assertEqual(target.read_text(), original)
-
-    def test_changed_upstream_is_rejected_without_overwriting(self):
-        original = security.CA.read_text().replace("20260816", "20270101")
-        security.CA.write_text(original)
-        with self.assertRaises(ValueError):
             security.apply_source()
-        self.assertEqual(security.CA.read_text(), original)
+            self.assertFalse(old_patch.exists())
+            self.assertTrue(new_patch.is_file())
+            self.assertEqual(makefile.read_text(), 'fixed')
+            old_patch.touch()
+            with self.assertRaisesRegex(ValueError, 'Unexpected'):
+                security.check_tree(new)
+            old_patch.unlink()
+            makefile.write_text('changed')
+            with self.assertRaises(subprocess.CalledProcessError):
+                security.apply_source()
+            self.assertEqual(makefile.read_text(), 'changed')
 
-    def test_missing_backport_and_wrong_hash_are_rejected(self):
-        self.feed("1.27")
-        with self.assertRaises(ValueError):
-            security.verify("re_cs_02_ap")
-        security.apply_source()
-        security.apply_feeds("re_cs_02_ap")
-        security.CA.write_text(security.CA.read_text().replace(security.CA_HASH, "0" * 64))
-        with self.assertRaises(ValueError):
-            security.verify("re_cs_02_ap")
+    def test_pins_refuse_source_overrides(self):
+        Path("sample").touch()
+        commit("different")
+        with self.assertRaisesRegex(ValueError, "revision"):
+            security.apply_source()
 
-    def test_ca_source_version_is_separate_from_apk_package_version(self):
-        security.apply_source()
-        text = security.CA.read_text()
-        self.assertEqual(security.value(text, "PKG_SOURCE"), "$(PKG_NAME)_20260816+nmu1.tar.xz")
-        version = security.value(text, "PKG_VERSION") + "-r" + security.value(text, "PKG_RELEASE")
-        self.assertRegex(version, r"^\d+(?:\.\d+)*-r\d+$")
+    def test_pinned_feed_is_idempotent_and_checks_both_hashes(self):
+        root = Path("feeds/packages")
+        fixtures = ROOT / "tests/fixtures/security"
+        for name in security.FEED_HASHES:
+            path = root / name
+            path.parent.mkdir(parents=True)
+            path.write_bytes((fixtures / f"{path.parent.name}.Makefile").read_bytes())
+        with contextlib.chdir(root):
+            security.git('init', '-q')
+            revision = commit("feed")
+        with patch.object(security, "AP_FEED", revision):
+            with self.assertRaises(ValueError):
+                security.ap_feed()
+            security.ap_feed(patch=True)
+            security.ap_feed(patch=True)
+            security.ap_feed()
+            for name in security.FEED_HASHES:
+                path = root / name
+                original = path.read_text()
+                path.write_text(original + '# drift')
+                with self.assertRaisesRegex(ValueError, "modified"):
+                    security.ap_feed(patch=True)
+                self.assertEqual(path.read_text(), original + '# drift')
+                path.write_text(original)
 
-    def test_profile_hooks_use_supported_workflow_order(self):
-        workflow = yaml.safe_load((ROOT / ".github/workflows/WRT-CONTAINER.yml").read_text())
-        steps = [s["name"] for s in workflow["jobs"]["core"]["steps"]]
-        order = ["Hook - After Clone", "Update Feeds", "Hook - After Feeds Update", "Install Feeds", "Apply Config", "Hook - Before Compile", "Download Packages"]
-        positions = [steps.index(name) for name in order]
-        self.assertEqual(positions, sorted(positions))
-        for profile in security.PROFILES:
-            path = ROOT / f"Configs/{profile}.yml"
-            hooks = yaml.safe_load(path.read_text())["hooks"]
-            for name, stage in (("after_clone", "source"), ("after_feeds_update", "feeds"), ("before_compile", "verify")):
-                script = subprocess.check_output(["python3", str(ROOT / "Configs/wrt_cfg.py"), "hook", str(path), name], text=True)
-                self.assertEqual(script, hooks[name].strip())
-                self.assertIn(f'security_updates.py" {stage} "$WRT_CONF"', script)
-                subprocess.run(["bash", "-n"], input=script, text=True, check=True)
+    def test_profiles_require_web_fix_and_reject_modules_or_unwanted_features(self):
+        for profile, expected in ((security.AP, check_config.AP), (security.X86, check_config.X86)):
+            config = ''.join(f'CONFIG_{k}={v}\n' for k, v in expected.items() if v != 'n')
+            self.assertEqual(len(expected), check_config.check_config(profile, config))
+            with self.assertRaisesRegex(ValueError, 'uhttpd-mod-ubus'):
+                check_config.check_config(profile, config.replace('CONFIG_PACKAGE_uhttpd-mod-ubus=y', ''))
+            added = 'other=m' if profile == security.AP else 'filebrowser=y'
+            with self.assertRaises(ValueError):
+                check_config.check_config(profile, config + 'CONFIG_PACKAGE_' + added)
+        with patch.object(security.packages, 'verify', return_value={}), \
+                patch.object(security, 'metadata', return_value={'PKG_SOURCE_DATE': '2026-10-19'}):
+            with self.assertRaisesRegex(ValueError, 'uhttpd'):
+                security.verify(security.X86)
 
-    def test_security_rebuild_cannot_restore_legacy_staging_cache(self):
-        workflow = yaml.safe_load((ROOT / ".github/workflows/WRT-CONTAINER.yml").read_text())
-        steps = workflow["jobs"]["core"]["steps"]
-        generator = next(s["run"] for s in steps if s["name"] == "Generate Cache Key")
-        cache = next(s["with"] for s in steps if s["name"] == "Check Caches")
-        self.assertIn('CACHE_SCOPE="${CACHE_SCOPE}-profile-v2-${PROFILE_HASH}"', generator)
-        for prefix in cache["restore-keys"].splitlines():
-            self.assertIn("env.CACHE_SCOPE", prefix)
-        # Execute the real key-generation shell with the workflow's paths.
-        env = dict(os.environ, WRT_CONF="x86_jp_skylake", WRT_VER="upstream", WRT_HASH="source", PATH_WORKDIR=str(ROOT.parent), PATH_CI=ROOT.name)
-        env["GITHUB_ENV"] = str(Path(self.temp.name) / "env")
-        subprocess.run(["bash", "-e", "-o", "pipefail", "-c", generator], env=env, check=True, capture_output=True)
-        values = Path(env["GITHUB_ENV"]).read_text()
-        self.assertIn("CACHE_SCOPE=upstream-x86_jp_skylake-profile-v2-", values)
-        self.assertIn("CACHE_KEY=upstream-x86_jp_skylake-profile-v2-", values)
+    def test_real_profile_hooks_and_pins(self):
+        for profile in (security.X86, security.AP):
+            path = CONFIGS / f"{profile}.yml"
+            config = yaml.safe_load(path.read_text())
+            hooks = config['hooks']
+            for name, hook in hooks.items():
+                script = subprocess.check_output([sys.executable, CONFIGS / 'wrt_cfg.py',
+                                                  'hook', path, name], text=True)
+                self.assertEqual(script, hook.strip())
+                subprocess.run(['bash', '-n'], input=script, text=True, check=True)
+            self.assertIn(' feeds ', hooks['after_feeds_update'])
+            self.assertIn(' verify ', hooks['before_compile'])
+            self.assertNotIn('filebrowser', config['config'])
+            if profile == security.AP:
+                self.assertEqual(config['branch'], security.AP_SOURCE)
+                self.assertIn(' source ', hooks['after_clone'])
+                subprocess.run(['bash', '-ec', hooks['before_feeds_update']], check=True)
+                feeds = Path('feeds.conf').read_text()
+                self.assertIn('^' + security.AP_FEED, feeds)
+                self.assertEqual(feeds.count('src-git '), 5)
+            else:
+                self.assertNotIn('after_clone', hooks)
+                self.assertEqual(config['branch'], 'openwrt-25.12')
+
+    def test_install_only_listed_packages_and_default_all(self):
+        Path('scripts').mkdir()
+        feeds = Path('scripts/feeds')
+        feeds.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+        feeds.chmod(0o755)
+        for profile in (security.AP, security.X86, 'x86_example'):
+            env = dict(os.environ, WRT_CONF=profile, PATH_WORKDIR=str(ROOT.parent),
+                       PATH_CI=ROOT.name, PATH_SRC=os.path.relpath(Path.cwd(), ROOT.parent),
+                       PATH_DIAGNOSTICS=str(Path.cwd()))
+            subprocess.run(['bash', '-eo', 'pipefail', '-c', STEPS['Install Feeds']],
+                           env=env, capture_output=True, check=True)
+            args = Path('feeds-install.log').read_text().split()
+            names = (CONFIGS / f"{profile}.packages").read_text().split() if profile == security.AP else ['-a']
+            self.assertEqual(args, ['install', *names])
+
+    def test_cache_namespace_includes_recipe_and_profile_changes(self):
+        generator = STEPS['Generate Cache Key']
+        for profile in (security.AP, security.X86):
+            env = dict(os.environ, WRT_CONF=profile, WRT_VER="upstream", WRT_HASH="src",
+                       PATH_WORKDIR=str(ROOT.parent), PATH_CI=ROOT.name,
+                       GITHUB_ENV=str(Path.cwd() / profile))
+            subprocess.run(['bash', '-eo', 'pipefail', '-c', generator],
+                           env=env, check=True, capture_output=True)
+            values = Path(profile).read_text()
+            self.assertIn(f'CACHE_SCOPE=upstream-{profile}-profile-v3-', values)
+            self.assertIn("find maintenance", generator)
+            self.assertIn('$WRT_CONF.packages', generator)
 
 
 if __name__ == "__main__":

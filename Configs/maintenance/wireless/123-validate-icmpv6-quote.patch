@@ -1,0 +1,223 @@
+Subject: [PATCH] nat46: validate IPv6 and quoted headers before QSDK translation
+
+Backport GHSA-hrc2-34cc-g8m5 to ayourtch/nat46 adb2f72e with the RE-CS-02
+NSS patch set. The QSDK fallback looks inside ICMPv6 errors before the
+checksum path, so validate the quote before address lookup. Limit the
+move to bytes actually present and keep the downstream exports and ID
+allocation intact.
+
+Adapted from https://github.com/ayourtch/nat46 commits
+7314a17676d0 (Kai), f2bb2ebe47e9 and f1ee8697007f (angus19), with
+quote and buffer handling from b22971f21690, 9cec02a3f3aa, 6621f70ca5c5,
+e6f393254a4d, 9a54fdf06649, 68287a6f0678 and 1331a31c7236 (Andrew Yourtchenko).
+
+--- a/nat46/modules/nat46-core.c
++++ b/nat46/modules/nat46-core.c
+@@ -1232,10 +1232,19 @@
+   __u32 v4saddr, v4daddr;
+   struct iphdr new_ipv4;
+   struct iphdr *iph = &new_ipv4;
+-  u16 proto = ip6h->nexthdr;
+-  u16 ipid = 0;
+-  u16 ipflags = htons(IP_DF);
+-  int infrag_payload_len = ntohs(ip6h->payload_len);
++  u16 proto;
++  u16 ipid;
++  u16 ipflags;
++  int infrag_payload_len;
++
++  if (v6_len < IPV6HDRSIZE) {
++    nat46debug(0, "xlate_payload6_to4: inner packet too short (%d)", v6_len);
++    return 0;
++  }
++  proto = ip6h->nexthdr;
++  ipid = 0;
++  ipflags = htons(IP_DF);
++  infrag_payload_len = ntohs(ip6h->payload_len);
+ 
+   /*
+    * The packet is supposedly our own packet after translation - so the rules
+@@ -1256,6 +1265,9 @@
+     }
+   }
+ 
++  /* The quote may carry only part of the original datagram. */
++  if (infrag_payload_len > v6_len - IPV6HDRSIZE)
++    infrag_payload_len = v6_len - IPV6HDRSIZE;
+ 
+   switch(proto) {
+     case NEXTHDR_TCP: {
+@@ -1314,7 +1326,7 @@
+     *ul_sum = rechecksum16(iph, 10, *ul_sum);
+   }
+ 
+-  memmove(((char *)pv6) + IPV4HDRSIZE, get_next_header_ptr6(ip6h, v6_len), v6_len - IPV4HDRSIZE);
++  memmove(((char *)pv6) + IPV4HDRSIZE, ptrans_hdr, v6_len - IPV6HDRSIZE);
+   memcpy(pv6, iph, IPV4HDRSIZE);
+   *ptailTruncSize += IPV6V4HDRDELTA;
+   return (v6_len - IPV6V4HDRDELTA);
+@@ -1330,6 +1342,12 @@
+   return icmp6_pptr;
+ }
+ 
++/* Exclude any atomic Fragment header between the outer IPv6 and ICMPv6 headers. */
++static int icmp6_quote_len(struct ipv6hdr *ip6h, struct icmp6hdr *icmp6h)
++{
++  return ntohs(ip6h->payload_len) - ((u8 *)(icmp6h + 1) - (u8 *)(ip6h + 1));
++}
++
+ static void nat46_fixup_icmp6_dest_unreach(nat46_instance_t *nat46, struct ipv6hdr *ip6h, struct icmp6hdr *icmp6h, struct sk_buff *old_skb, int *ptailTruncSize) {
+   /*
+    * Destination Unreachable (Type 1)  Set the Type to 3, and adjust
+@@ -1376,7 +1394,7 @@
+     default:
+       ip6h->nexthdr = NEXTHDR_NONE;
+   }
+-  len = ntohs(ip6h->payload_len)-sizeof(*icmp6h);
++  len = icmp6_quote_len(ip6h, icmp6h);
+   len = xlate_payload6_to4(nat46, (icmp6h + 1), get_next_header_ptr6((icmp6h + 1), len), len, &icmp6h->icmp6_cksum, ptailTruncSize);
+ }
+ 
+@@ -1415,7 +1433,7 @@
+    *            b.  If the packet is greater than 1280 bytes, the translator
+    *                SHOULD set the IPv4 DF bit to 1.
+    */
+-  int len = ntohs(ip6h->payload_len)-sizeof(*icmp6h);
++  int len = icmp6_quote_len(ip6h, icmp6h);
+   u16 *pmtu = ((u16 *)icmp6h) + 3; /* IPv4-compatible MTU value is 16 bit */
+   u16 old_csum = icmp6h->icmp6_cksum;
+ 
+@@ -1436,7 +1454,7 @@
+    * checksum both to take the type change into account and to
+    * exclude the ICMPv6 pseudo-header.  The Code is unchanged.
+    */
+-  int len = ntohs(ip6h->payload_len)-sizeof(*icmp6h);
++  int len = icmp6_quote_len(ip6h, icmp6h);
+   len = xlate_payload6_to4(nat46, (icmp6h + 1), get_next_header_ptr6((icmp6h + 1), len), len, &icmp6h->icmp6_cksum, ptailTruncSize);
+ 
+   update_icmp6_type_code(nat46, icmp6h, 11, icmp6h->icmp6_code);
+@@ -1483,7 +1501,7 @@
+   u32 *pptr6 = icmp6_parameter_ptr(icmp6h);
+   u8 *pptr4 = icmp_parameter_ptr((struct icmphdr *)icmp6h);
+   u8 new_pptr = -1;
+-  int len = ntohs(ip6h->payload_len)-sizeof(*icmp6h);
++  int len = icmp6_quote_len(ip6h, icmp6h);
+ 
+   switch(icmp6h->icmp6_code) {
+     case 1:
+@@ -1556,8 +1574,9 @@
+     nat46debug(3, "Not an IPv6 packet");
+     return 1;
+   }
+-  if(old_skb->len < sizeof(struct ipv6hdr) || ip6h->version != 6) {
+-    nat46debug(3, "Len short or not correct version: %d", ip6h->version);
++  if (old_skb->len < sizeof(*ip6h) || ip6h->version != 6 ||
++      old_skb->len < sizeof(*ip6h) + ntohs(ip6h->payload_len)) {
++    nat46debug(3, "Invalid or truncated IPv6 packet");
+     return 1;
+   }
+   if (!(ipv6_addr_type(&ip6h->saddr) & IPV6_ADDR_UNICAST)) {
+@@ -1992,8 +2011,45 @@
+ }
+ EXPORT_SYMBOL(xlate_6_to_4);
+ 
++static bool nat46_l4_fits(u8 proto, unsigned int len)
++{
++  switch (proto) {
++    case NEXTHDR_TCP: return len >= sizeof(struct tcphdr);
++    case NEXTHDR_UDP: return len >= sizeof(struct udphdr);
++    case NEXTHDR_ICMP: return len >= sizeof(struct icmp6hdr);
++    default: return true;
++  }
++}
++
++static bool nat46_icmp6_fits(const struct icmp6hdr *icmp6h, unsigned int len)
++{
++  const struct ipv6hdr *inner;
++  const struct frag_hdr *fh;
++  u8 proto;
++
++  if (len < sizeof(*icmp6h))
++    return false;
++  if (icmp6h->icmp6_type & 128)
++    return true;
++  if (len < sizeof(*icmp6h) + sizeof(*inner))
++    return false;
++  inner = (const struct ipv6hdr *)(icmp6h + 1);
++  len -= sizeof(*icmp6h) + sizeof(*inner);
++  proto = inner->nexthdr;
++  if (proto == NEXTHDR_FRAGMENT) {
++    if (len < sizeof(*fh) || ntohs(inner->payload_len) < sizeof(*fh))
++      return false;
++    fh = (const struct frag_hdr *)(inner + 1);
++    if (fh->frag_off != 0)
++      return false;
++    proto = fh->nexthdr;
++    len -= sizeof(*fh);
++  }
++  return nat46_l4_fits(proto, len);
++}
++
+ int nat46_ipv6_input(struct sk_buff *old_skb) {
+-  struct ipv6hdr *ip6h = ipv6_hdr(old_skb);
++  struct ipv6hdr *ip6h;
+   uint32_t ver_class_flow;
+   uint8_t hop_limit;
+   nat46_xlate_rulepair_t *apair;
+@@ -2007,7 +2063,7 @@
+   int err = 0;
+   int tailTruncSize = 0;
+   int v6packet_l3size = sizeof(*ip6h);
+-  int l3_infrag_payload_len = ntohs(ip6h->payload_len);
++  int l3_infrag_payload_len;
+   int check_for_l4 = 0;
+ 
+   if (unlikely(nat46 == NULL)) {
+@@ -2017,15 +2073,21 @@
+ 
+   nat46debug(4, "nat46_ipv6_input packet");
+ 
++  if (skb_linearize_cow(old_skb))
++    goto done;
++  ip6h = ipv6_hdr(old_skb);
+   if(unlikely(ip6_input_not_interested(nat46, ip6h, old_skb))) {
+     nat46debug(1, "nat46_ipv6_input not interested");
+     goto done;
+   }
+   nat46debug(5, "nat46_ipv6_input next hdr: %d, len: %d, is_fragment: %d",
+                 ip6h->nexthdr, old_skb->len, ip6h->nexthdr == NEXTHDR_FRAGMENT);
++  l3_infrag_payload_len = ntohs(ip6h->payload_len);
+   proto = ip6h->nexthdr;
+   if (proto == NEXTHDR_FRAGMENT) {
+     struct frag_hdr *fh = (struct frag_hdr*)(ip6h + 1);
++    if (l3_infrag_payload_len < sizeof(*fh))
++      goto done;
+     v6packet_l3size += sizeof(struct frag_hdr);
+     l3_infrag_payload_len -= sizeof(struct frag_hdr);
+     nat46debug(2, "Fragment ID: %08X", fh->identification);
+@@ -2059,7 +2121,11 @@
+         if (err) {
+           goto done;
+         }
++        if (skb_linearize_cow(old_skb))
++          goto done;
+         ip6h = ipv6_hdr(old_skb);
++        if (ip6_input_not_interested(nat46, ip6h, old_skb))
++          goto done;
+         v6packet_l3size = sizeof(*ip6h);
+         l3_infrag_payload_len = ntohs(ip6h->payload_len);
+         frag_off = 0; /* no DF bit */
+@@ -2072,6 +2138,13 @@
+     check_for_l4 = 1;
+   }
+ 
++  /* QSDK's address fallback reads the quote before the checksum fixups. */
++  if (check_for_l4 && !nat46_l4_fits(proto, l3_infrag_payload_len))
++    goto done;
++  if (proto == NEXTHDR_ICMP &&
++      !nat46_icmp6_fits(add_offset(ip6h, v6packet_l3size), l3_infrag_payload_len))
++    goto done;
++
+   if (!pairs_xlate_v6_to_v4_outer(nat46, &apair, ip6h, proto, &v4saddr, &v4daddr)) {
+     if (proto == NEXTHDR_ICMP) {
+       struct icmp6hdr *icmp6h = add_offset(ip6h, v6packet_l3size);

@@ -1,0 +1,19 @@
+Backport Moby's Linux runtime updates to the 29.10.2 Dockerfile used
+by the OpenWrt recipe's EnsureVendoredVersion checks. containerd 2.4.4
+also selects runc 1.6.1 in script/setup/runc-version.
+
+https://github.com/moby/moby/commit/3bdf291edf3f5ccb3f26058713214bdc086fc629
+https://github.com/moby/moby/commit/fcddda208124a80b0bf9bff1165c966030cd62cf
+
+--- a/Dockerfile
++++ b/Dockerfile
+@@ -147,3 +147,3 @@
+ # renovate: datasource=github-tags depName=containerd/containerd
+-ARG CONTAINERD_VERSION=v2.4.3
++ARG CONTAINERD_VERSION=v2.4.4
+ ADD https://github.com/containerd/containerd.git?ref=${CONTAINERD_VERSION}&keep-git-dir=1 .
+@@ -290,3 +290,3 @@
+ # renovate: datasource=github-tags depName=opencontainers/runc
+-ARG RUNC_VERSION=v1.5.3
++ARG RUNC_VERSION=v1.6.1
+ ADD https://github.com/opencontainers/runc.git?ref=${RUNC_VERSION}&keep-git-dir=1 .

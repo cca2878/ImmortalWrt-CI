@@ -1,0 +1,43 @@
+--- a/net/usteer/Makefile
++++ b/net/usteer/Makefile
+@@ -3,13 +3,13 @@
+ include $(TOPDIR)/rules.mk
+ 
+ PKG_NAME:=usteer
+-PKG_SOURCE_DATE:=2026-05-19
+-PKG_SOURCE_VERSION:=7532e1252fb937fe34b6da05e86fd34babd91ef5
++PKG_SOURCE_DATE:=2026-12-16
++PKG_SOURCE_VERSION:=e6549816573ec55f77aa5228db1d59db7299eb24
+ PKG_RELEASE:=1
+ 
+ PKG_SOURCE_PROTO:=git
+ PKG_SOURCE_URL=https://git.openwrt.org/project/usteer.git
+-PKG_MIRROR_HASH:=7d49d3659c07bebb9c9f68953bbf074840f83de4d38b578e08672b3029506088
++PKG_MIRROR_HASH:=5f8078883e9325920a97d45f8840649d8f1eacc5788c5531fac97da36b458e06
+ 
+ PKG_MAINTAINER:=David Bauer <mail@david-bauer.net>
+ PKG_LICENSE:=GPL-2.0-only
+@@ -18,6 +18,8 @@
+ 
+ include $(INCLUDE_DIR)/package.mk
+ include $(INCLUDE_DIR)/cmake.mk
++
++TARGET_CFLAGS += -Wno-error=unused-result
+ 
+ define Package/usteer
+   SECTION:=net
+--- a/lang/golang/golang1.27/Makefile
++++ b/lang/golang/golang1.27/Makefile
+@@ -8,10 +8,10 @@
+ 
+ PKG_NAME:=golang1.27
+ GO_VERSION_MAJOR_MINOR:=1.27
+-GO_VERSION_PATCH:=2
++GO_VERSION_PATCH:=5
+ GO_VERSION_RC:=
+ GO_BOOTSTRAP_VERSION:=bootstrap
+-PKG_HASH:=03495da2ba64894d40f5c4992e49454fa78b50690604ff92b6afff5081b76e62
++PKG_HASH:=72b8bac669666b1a72706f0703babf8936f316183afd4cdc479adb2a59b34779
+ 
+ PKG_VERSION:=$(GO_VERSION_MAJOR_MINOR)$(if $(GO_VERSION_RC),.0)$(if $(GO_VERSION_PATCH),.$(GO_VERSION_PATCH))
+ PKG_FILE_VERSION:=$(GO_VERSION_MAJOR_MINOR)$(if $(GO_VERSION_RC),rc$(GO_VERSION_RC))$(if $(GO_VERSION_PATCH),.$(GO_VERSION_PATCH))

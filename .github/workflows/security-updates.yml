@@ -5,6 +5,8 @@ on:
     paths:
       - Configs/security_updates.py
       - Configs/security/**
+      - Configs/maintenance/**
+      - Configs/re_cs_02_ap.packages
       - Configs/x86_jp_skylake.yml
       - Configs/re_cs_02_ap.yml
       - Configs/wrt_cfg.py
