@@ -1,48 +1,48 @@
-# Security backports for the pinned RE-CS-02 AP source
+# 常用固件的安全更新
 
-Only `re_cs_02_ap` calls `Configs/security_updates.py`. Its source and feed pins
-remain unchanged. Hooks apply source updates after cloning, Go updates before
-feed indexing, and verify all five recipes before compilation.
+在 WRT-CONTAINER 中选择 `x86_jp_skylake` 或 `re_cs_02_ap`。首次验证时关闭
+`WRT_CACHE` 和 `WRT_TEST`，仓库、分支和提交覆盖项留空。配置只保留目标和必要选项。
+`maintenance/check_config.py` 在 `make defconfig` 后检查实际选包、驱动、文件系统与安全设置。
 
-* CA source: Debian `20260816+nmu1`, SHA-256 from its `.dsc`:
-  https://deb.debian.org/debian/pool/main/c/ca-certificates/ca-certificates_20260816+nmu1.dsc
-  This blacklists `emSign ECC Root CA - G3` and `Comodo AAA Services root`.
-  The APK package version remains `20261020-r1`; the source archive is explicit
-  because APK does not accept Debian's `+nmu1` version suffix.
-* Go 1.27.3: source SHA-256 from https://go.dev/dl/?mode=json. The pinned feed
-  still contains 1.27.2. No additional compiler recipe is needed.
-* uhttpd: source `ca796d7dec5697a2d1a7a42be79677f239b64282` includes the
-  unauthenticated out-of-bounds-read fix for non-string ubus list parameters:
-  https://github.com/openwrt/uhttpd/commit/64dcf47aa7f84ae60db9a3950e5c4b8fbe5ed6f1
-* rpcd: source `469d7852316ef692805396d8af744ec43604b842` enforces session ACLs
-  for non-root ubus callers:
-  https://github.com/openwrt/rpcd/commit/469d7852316ef692805396d8af744ec43604b842
-* ubus: source `db20eff5535fe3126c05dc0edc029caf0e82fe10` supplies the
-  `pre_invoke` API required by that rpcd fix. Update these recipes together.
+两套固件都要求 [uhttpd 93b05e0b 或更新版本](https://github.com/openwrt/uhttpd/security/advisories/GHSA-788h-w5m4-j5xv)
+和 [iperf3 3.22.2 或更新版本](https://github.com/esnet/iperf/releases/tag/3.22.2)。
+升级前限制 LuCI、SSH 和测速服务的访问范围。构建流程不改管理地址、防火墙、SSID 或隧道。
 
-The three git source dates and mirror hashes are copied from
-`immortalwrt/immortalwrt` master at
-`89f1ef18c888f841633f19f92655ee4b7f7716a4`. Package layout, options and install
-rules stay as defined by the AP source. Unknown revisions and incorrect
-patched hashes fail closed.
+## x86 主路由
 
-`x86_jp_skylake` now uses unmodified openwrt-25.12 recipes: CA blacklist
-patches, Go 1.26.10/1.27.3 and cloudflared 2026.10.6 are upstream. The old CA
-overlay would duplicate the blacklist patch, and the old cloudflared version
-guard would reject the newer release. The bundled Go recipe and cloudflared
-vendor workaround have been removed; cloudflared 2026.10.6 has no vendor tree.
+核心配方跟随 ImmortalWrt `openwrt-25.12`，保留稳定版的 ubus ABI。
+如自行给非 root 进程授予 rpcd 对象访问权限，需重新审查
+[ubus ACL](https://github.com/openwrt/rpcd/commit/469d7852316ef692805396d8af744ec43604b842)。
+移除已归档且有[未修复漏洞](https://github.com/filebrowser/filebrowser/security/advisories/GHSA-c4fr-5f24-4wrj)的 File Browser 及 LuCI 入口。
 
-Both profiles use a new `profile-v2` cache namespace. It hashes profile YAML
-(including pins and hooks), plus the helper for AP only. Legacy staging outputs
-cannot match its exact or restore keys. Start the first full rebuild with
-`WRT_CACHE=false` and `WRT_TEST=false`, without source overrides.
+`maintenance/packages.py` 只在旧配方版本和 SHA-256 匹配时更新文件。保留较新的上游版本。
+当前目标包括 [curl 8.24.0](https://curl.se/docs/CVE-2026-111952.html)、
+[libseccomp 2.6.2](https://github.com/seccomp/libseccomp/security/advisories/GHSA-q75f-27j4-2h7j)、
+[Docker 29.10.2](https://github.com/moby/moby/releases/tag/docker-v29.10.2)、
+containerd 2.4.4 和 runc 1.6.1。Dockerfile 的两处运行时更新来自补丁头列出的 Moby 提交。
+保留 CLI 与守护进程的一致性检查、运行时依赖校验及 seccomp。独立运行时版本与
+Moby 内部打包的 Go 模块版本分开管理。feed 完成配套升级后即可移除相应回移。
 
-The AP audit also checked OpenSSL 3.5.9 and its corrected AES-SIV patch,
-hostapd, dropbear, cgi-io and the selected package set. curl and libssh2 recipes
-are available through feeds but are not selected in the AP image. The pinned
-NSS kernel remains 6.18.55; kernel.org has newer stable releases, but updating
-the NSS kernel/patch stack requires a separate compatibility validation.
+## 京东云 RE-CS-02
 
-Diagnostics record verified recipe metadata in `security-updates.json`.
-Recipe tests do not replace a complete firmware build or hardware validation.
-Flash and restart to replace deployed certificates and binaries.
+保留 VIKINGYFY `f9b0ce7`、五个固定 feed、NSS、双频、EROFS、F2FS 和可选 MAP-E。
+`re_cs_02_ap.packages` 控制参与依赖解析的配方，实际内置项由 YAML 和依赖关系决定。
+
+1. 在临时源码树中，`security_updates.py` 从 [ImmortalWrt b84931d5](https://github.com/immortalwrt/immortalwrt/tree/b84931d5b1951dbbf320bb0f5d0c0e8dfbba4948)
+   取 12 个用户态组件的配方和补丁。使用 Git 校验固定提交和文件集。保留原版 procd 辅助脚本及 Dropbear 初始化与配置，兼容原系统函数和网桥重建。
+   包括 CA 20261130、OpenSSL 3.5.10、mbedTLS 3.6.8、Dropbear 2026.95、libevent 2.1.13、
+   uhttpd、ubus、rpcd、procd、libubox、ustream-ssl 和 iwinfo。
+2. `maintenance/wireless.py` 给 6.18.55 回移 [TCP 修复](https://git.kernel.org/stable/c/a47406c769f72c070386985488f1c4d057df86b2)，
+   保留原 NSS 接口并补 [nat46 长度检查](https://github.com/openwrt/openwrt/security/advisories/GHSA-hrc2-34cc-g8m5)。
+   移除 [hostapd 跨频断连回退补丁](https://github.com/openwrt/openwrt/commit/514ed9c98ec03a4ff41d36714aee542d47fc136d)，
+   补入 RADIUS 2026-5。内核仍显示 6.18.55，后续仍需验证新版内核及 NSS。
+3. `maintenance/ap-feed.patch` 更新 [usteer](https://github.com/openwrt/openwrt/security/advisories/GHSA-3367-p84m-h68p)
+   和 Go 1.27.5 配方。更新固定提交时应同时审查这些补丁、文件校验值和测试。
+   Go 工具链配方可用不代表 AP 镜像内含 Go 程序。
+
+## 验证
+
+本地运行 `python3 -m unittest discover -s tests -v`。完整构建后，核对 diagnostics 的
+`build-inputs.txt`、`security-updates.json`、`full.config` 和固件的 `.manifest`。
+缓存键覆盖 YAML、可选包清单和维护目录。升级前备份配置并准备恢复途径。
+分台升级后检查网络、DNS、容器、双频漫游、VLAN 隔离及重启持久化。

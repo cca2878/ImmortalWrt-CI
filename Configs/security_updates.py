@@ -1,121 +1,127 @@
 #!/usr/bin/env python3
-"""Apply reviewed security backports before feed indexing/config generation.
-
-Run from the OpenWrt source directory. Unexpected upstream versions fail closed:
-review/remove the overlay when upstream incorporates equivalent or newer fixes.
-"""
+"""WRT-CONTAINER hooks. Run in the disposable OpenWrt source checkout."""
 import argparse
+from hashlib import sha256
 import json
 from pathlib import Path
 import re
+import subprocess
+import sys
 
-PROFILES = ("re_cs_02_ap",)
-CA_VERSION = "20261020"  # APK versions cannot contain Debian's +nmu suffix.
-CA_SOURCE = "$(PKG_NAME)_20260816+nmu1.tar.xz"
-CA_HASH = "914416a1e44a25733aff51092fe4e27fdec1c9f6e8d1db0b8364922486153134"
-GO = {
-    "1.27": ("2", "3", "6e7749035cf360f06b2575d162ea79df9fda8ef671889e5c375f8e50777f26bb"),
+from maintenance import packages, wireless
+from maintenance.check_config import check_config
+
+AP = "re_cs_02_ap"
+X86 = "x86_jp_skylake"
+AP_SOURCE = "f9b0ce7650fdcc7f4793256a3ae43c1132e2bc49"
+# Import matching patches with reviewed userland recipes. Keep the
+# vendor kernel, radio stack, board files and toolchain on the tested base.
+UPSTREAM = "b84931d5b1951dbbf320bb0f5d0c0e8dfbba4948"
+RECIPES = (
+    "package/system/ca-certificates", "package/system/ubus", "package/system/rpcd",
+    "package/system/procd", "package/network/services/uhttpd",
+    "package/network/services/dropbear", "package/network/utils/iwinfo",
+    "package/libs/ustream-ssl", "package/libs/libubox", "package/libs/libevent2",
+    "package/libs/openssl", "package/libs/mbedtls",
+)
+# New procd helpers depend on a newer base-files API. Retain the vendor
+# Dropbear bridge-rebind hook and key defaults, but update its C patches.
+VENDOR = ("package/system/procd/files", "package/network/services/dropbear/files",
+          "package/network/services/dropbear/Config.in")
+AP_FEED = "8d50d4ea3f11eef6f8fcc889cd35ba6fcb530481"
+AP_PATCH = Path(__file__).resolve().parent / "maintenance/ap-feed.patch"
+# Whole Makefile hashes after the small feed patch. Keep the original Go
+# build layout and apply the GCC 15 workaround together with the usteer fix.
+FEED_HASHES = {
+    "net/usteer/Makefile": "2c2dbb0a75321ce2e3ab0ce6b43aafecced4154989e3fe45838783c92fa29353",
+    "lang/golang/golang1.27/Makefile": "18b833bf42d7a3026bfdbb818768220da11308f292fd7c0419f284b4d2882b7f",
 }
-CA = Path("package/system/ca-certificates/Makefile")
-GOLANG = Path("feeds/packages/lang/golang")
-# Source metadata from immortalwrt/immortalwrt master. Keep ubus and rpcd
-# together: rpcd's non-root session checks require libubus's pre_invoke API.
-SOURCE_UPDATES = {
-    Path("package/network/services/uhttpd/Makefile"): (
-        "373145f72c884c36a2b16f7f47e74ffae06bd754",
-        "ca796d7dec5697a2d1a7a42be79677f239b64282", "2026-10-19",
-        "6a2fbcc0dbd3f6c9d076037f23b8544356487aea6b00d2a82a3591b09ba4a8e4"),
-    Path("package/system/ubus/Makefile"): (
-        "414c60a2e29e72c2c4f573bc50ad54aef076d169",
-        "db20eff5535fe3126c05dc0edc029caf0e82fe10", "2026-10-28",
-        "6c877039f5e57429c964848332636439ed1b34b2e9445e51c5ec8e290dab8d0a"),
-    Path("package/system/rpcd/Makefile"): (
-        "d99f703e4035d03fbcfbada3cb697db346c2b984",
-        "469d7852316ef692805396d8af744ec43604b842", "2026-10-28",
-        "dec618e00ee5550b360498997fc5c4725526243e22e866aab3d584e919e0603d"),
-}
 
 
-def value(text, name):
-    matches = re.findall(r"^" + re.escape(name) + r":=(.*)$", text, re.M)
-    if len(matches) != 1:
-        raise ValueError(f"Expected one {name} assignment")
-    return matches[0].strip()
+def git(*args, cwd="."):
+    return subprocess.check_output(["git", *args], text=True, cwd=cwd).strip()
 
 
-def replace(text, name, new):
-    value(text, name)  # Refuse changed/ambiguous Makefile layouts.
-    return re.sub(r"^" + re.escape(name) + r":=.*$", lambda _: f"{name}:={new}", text, flags=re.M)
+def require_head(revision, cwd="."):
+    if git("rev-parse", "HEAD", cwd=cwd) != revision:
+        raise ValueError(f"{cwd}: unreviewed AP revision, check the profile pins")
 
 
-def update(path, version_key, old, new, checksum, hash_key="PKG_HASH"):
-    text = path.read_text()
-    current = value(text, version_key)
-    if current not in (old, new):
-        raise ValueError(f"{path}: unexpected {version_key}={current}; review the backport")
-    if current == new:
-        if value(text, hash_key) != checksum:
-            raise ValueError(f"{path}: patched version has an unexpected source hash")
-        return
-    text = replace(text, version_key, new)
-    text = replace(text, hash_key, checksum)
-    text = replace(text, "PKG_RELEASE", "1")
-    path.write_text(text)
+def overlay_paths():
+    return (*RECIPES, *(":(exclude)" + path for path in VENDOR))
+
+
+def check_tree(ref):
+    # Compare both tracked content and the file set, including removed patches.
+    git("diff", "--exit-code", "--no-ext-diff", ref, "--", *overlay_paths())
+    git("diff", "--exit-code", "HEAD", "--", *VENDOR)
+    if git("ls-files", "--others", "--", *RECIPES):
+        raise ValueError("Unexpected files in the AP recipe overlay")
 
 
 def apply_source():
-    source = value(CA.read_text(), "PKG_SOURCE")
-    if source not in ("$(PKG_NAME)_$(PKG_VERSION).tar.xz", CA_SOURCE):
-        raise ValueError("Unexpected CA source archive")
-    update(CA, "PKG_VERSION", "20260816", CA_VERSION, CA_HASH)
-    CA.write_text(replace(CA.read_text(), "PKG_SOURCE", CA_SOURCE))
-    for path, (old, new, date, checksum) in SOURCE_UPDATES.items():
-        update(path, "PKG_SOURCE_VERSION", old, new, checksum, "PKG_MIRROR_HASH")
-        path.write_text(replace(path.read_text(), "PKG_SOURCE_DATE", date))
+    require_head(AP_SOURCE)
+    if subprocess.call(["git", "cat-file", "-e", UPSTREAM + "^{commit}"],
+                       stderr=subprocess.DEVNULL):
+        git("fetch", "--no-tags", "--depth=1",
+            "https://github.com/immortalwrt/immortalwrt.git", UPSTREAM)
+    if git("diff", "--name-only", UPSTREAM, "--", *overlay_paths()):
+        check_tree("HEAD")
+        # Also update this temporary index so obsolete tracked patches disappear
+        # and newly added files are included in the pre-build check.
+        git("restore", "--worktree", "--staged", "--source=" + UPSTREAM, "--", *overlay_paths())
+    check_tree(UPSTREAM)
+    wireless.apply()
 
 
-def apply_feeds(profile):
-    found = False
-    for minor, (old, new, checksum) in GO.items():
-        path = GOLANG / f"golang{minor}/Makefile"
-        if path.exists():
-            if value(path.read_text(), "GO_VERSION_MAJOR_MINOR") != minor:
-                raise ValueError(f"{path}: mismatched Go compiler series")
-            update(path, "GO_VERSION_PATCH", old, new, checksum)
-            found = True
-    if not found:
-        raise ValueError("No supported Go compiler in packages feed")
+def ap_feed(patch=False):
+    root = Path("feeds/packages")
+    require_head(AP_FEED, root)
+    if patch and not git("diff", "--name-only", "HEAD", "--", *FEED_HASHES, cwd=root):
+        git("apply", str(AP_PATCH), cwd=root)
+    for path, expected in FEED_HASHES.items():
+        if sha256((root / path).read_bytes()).hexdigest() != expected:
+            raise ValueError(f"{path}: missing or modified AP feed update")
+
+
+def metadata(directory):
+    text = (Path(directory) / "Makefile").read_text()
+    return dict(re.findall(r"^(PKG_(?:SOURCE_VERSION|SOURCE_DATE|VERSION|RELEASE|HASH|MIRROR_HASH)):?=(\S+)", text, re.M))
 
 
 def verify(profile):
-    result = {"profile": profile, "packages": {}}
-    def check(path, expected):
-        text = path.read_text()
-        actual = {key: value(text, key) for key in expected}
-        if actual != expected:
-            raise ValueError(f"{path}: security backport missing: {actual}")
-        result["packages"][str(path)] = actual
-    check(CA, {"PKG_VERSION": CA_VERSION, "PKG_SOURCE": CA_SOURCE, "PKG_HASH": CA_HASH})
-    for path, (_, new, date, checksum) in SOURCE_UPDATES.items():
-        check(path, {"PKG_SOURCE_VERSION": new, "PKG_SOURCE_DATE": date, "PKG_MIRROR_HASH": checksum})
-    for minor, (_, patch, checksum) in GO.items():
-        path = GOLANG / f"golang{minor}/Makefile"
-        if path.exists():
-            check(path, {"GO_VERSION_MAJOR_MINOR": minor, "GO_VERSION_PATCH": patch, "PKG_HASH": checksum})
-    if not (GOLANG / "golang1.27/Makefile").exists():
-        raise ValueError("Profile's Go compiler is missing")
+    result = {"profile": profile, "feeds": packages.verify(profile)}
+    if profile == AP:
+        require_head(AP_SOURCE)
+        check_tree(UPSTREAM)
+        ap_feed()
+        result.update(upstream=UPSTREAM, patches=wireless.verify(), feed_hashes=FEED_HASHES)
+    recipes = {path: metadata(path) for path in RECIPES}
+    # Both images expose LuCI via uhttpd-mod-ubus. Refuse older overrides.
+    http = recipes["package/network/services/uhttpd"]
+    date = http["PKG_SOURCE_DATE"]
+    if date < "2026-11-05" or (date == "2026-11-05" and
+            http["PKG_SOURCE_VERSION"] != "93b05e0b65d91c23c5aa8fdde378df1f174ec71d"):
+        raise ValueError("uhttpd lacks the reviewed /ubus security fixes")
+    result["packages"] = recipes
+    result["checks"] = check_config(profile, Path(".config").read_text())
+    print(f"{profile}: {result['checks']} effective settings passed", file=sys.stderr)
     return result
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=("source", "feeds", "verify"))
-    parser.add_argument("profile", choices=PROFILES)
+    parser.add_argument("profile", choices=(AP, X86))
     args = parser.parse_args()
     if args.stage == "source":
+        if args.profile != AP:
+            parser.error("Only the AP uses a source overlay")
         apply_source()
     elif args.stage == "feeds":
-        apply_feeds(args.profile)
+        if args.profile == AP:
+            ap_feed(patch=True)
+        packages.apply(args.profile)
     else:
         print(json.dumps(verify(args.profile), indent=2))
 

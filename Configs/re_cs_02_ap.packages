@@ -1,0 +1,14 @@
+abseil-cpp attr bluez cgi-io cryptsetup csstidy
+curl cyrus-sasl db dbus expat gdbm
+glib2 gnutls hwdata icu iperf3 kmod
+krb5 libaio libedit libev libffi libgpiod
+libical libidn2 libpam libsodium libssh libssh2
+libtasn1 libtirpc libusb-compat linenoise lm-sensors luasrcdiet
+luci luci-app-firewall luci-app-lldpd luci-app-package-manager luci-app-usteer luci-base
+luci-lib-uqr luci-light luci-mod-admin-full luci-mod-network luci-mod-status luci-mod-system
+luci-proto-ipv6 luci-proto-ppp luci-theme-argon luci-theme-bootstrap lucihttp lvm2
+net-snmp nghttp2 nghttp3 ngtcp2 openldap p11-kit
+pciutils perl protobuf protobuf-c python-build python-flit-core
+python-installer python-packaging python-pyproject-hooks python-setuptools python-wheel python3
+rpcd-mod-luci rpcd-mod-rrdns sqlite3 ucode-mod-html unbound usteer
+wget xz zstd

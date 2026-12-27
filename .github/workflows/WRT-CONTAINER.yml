@@ -346,17 +346,16 @@ jobs:
           fi
 
           CACHE_SCOPE="${WRT_VER}-${WRT_CONF}"
-          # Version the namespace so removing old overlays cannot restore their
-          # staging outputs. Profile YAML includes source/feed pins and hooks.
+          # Never restore host tools or target libraries across recipe changes.
           case "$WRT_CONF" in
             x86_jp_skylake|re_cs_02_ap)
               PROFILE_HASH=$({
-                cat "$CONFIG_YML"
-                if [ "$WRT_CONF" = "re_cs_02_ap" ]; then
-                  cat "$PATH_WORKDIR/$PATH_CI/Configs/security_updates.py"
-                fi
+                cd "$PATH_WORKDIR/$PATH_CI/Configs"
+                sha256sum "$WRT_CONF.yml" security_updates.py
+                if [ -f "$WRT_CONF.packages" ]; then sha256sum "$WRT_CONF.packages"; fi
+                find maintenance -type f ! -name '*.pyc' -print0 | LC_ALL=C sort -z | xargs -0 sha256sum
               } | sha256sum | cut -c1-16)
-              CACHE_SCOPE="${CACHE_SCOPE}-profile-v2-${PROFILE_HASH}"
+              CACHE_SCOPE="${CACHE_SCOPE}-profile-v3-${PROFILE_HASH}"
               ;;
           esac
           echo "CACHE_SCOPE=$CACHE_SCOPE" >> $GITHUB_ENV
@@ -501,7 +500,14 @@ jobs:
         run: |
           echo "=====Installing Feeds====="
           cd $PATH_WORKDIR/$PATH_SRC
-          ./scripts/feeds install -a 2>&1 | tee "$PATH_DIAGNOSTICS/feeds-install.log"
+          # A profile can limit available definitions before Kconfig runs.
+          # This avoids the AP feed's unrelated Qt5/squeezelite dependency loop.
+          PACKAGE_LIST="$PATH_WORKDIR/$PATH_CI/Configs/$WRT_CONF.packages"
+          if [ -f "$PACKAGE_LIST" ]; then
+            xargs -r ./scripts/feeds install < "$PACKAGE_LIST"
+          else
+            ./scripts/feeds install -a
+          fi 2>&1 | tee "$PATH_DIAGNOSTICS/feeds-install.log"
           echo "Feeds install completed!"
 
       # ── Hook 4: After install ─────────────────────────────────────────────

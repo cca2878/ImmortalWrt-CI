@@ -1,12 +1,14 @@
 # Configs 目录说明
 
-此目录存放 `WRT-CONTAINER.yml` 工作流的编译配置文件。每个配置对应一个独立的 YAML 文件，所有构建信息（仓库、分支、.config 内容、feeds、钩子命令）全部存储在单一文件内。
+此目录存放 `WRT-CONTAINER.yml` 工作流的编译配置文件。每个配置对应一个独立的 YAML 文件，其中包含仓库、分支、配置选项、feeds 和钩子。常用固件的补丁与检查流程见[安全更新说明](security/README.md)。
 
 ## 目录结构
 
 ```
 Configs/
-  <配置名>.yml    # 单一配置文件，存储所有构建信息
+  <配置名>.yml    # 配置入口
+  <配置名>.packages  # 可选，按空白分隔要安装的 feed 配方名，省略时使用 install -a
+  maintenance/   # 共享检查和定点补丁
   wrt_cfg.py     # YAML 解析辅助脚本（工作流内部使用）
   README.md
 ```
